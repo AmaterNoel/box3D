@@ -1,0 +1,11 @@
+.idea/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+save_pt/
+outputs/
+
+.DS_Store
+Thumbs.db

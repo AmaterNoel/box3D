@@ -1,0 +1,329 @@
+总体目标
+输入一段视频，每帧已经由预训练模型提供：
+\{id_{k,t}, mask_{k,t}\} 
+模型需要预测：
+\{C_t\}_{t=1}^{T}, \{O_k\}_{k=1}^{K}​ 
+其中：
+C_t​：第 t 帧相机位置和朝向； 
+O_k​：第 k 个关键目标的相对 3D 体； 
+所有坐标都是相对坐标； 
+固定第一帧相机为： 
+p_1=(0,0,-1), \quad R_1=I 
+固定场景中心为： 
+o=(0,0,0) 
+固定视场角： 
+\theta_h=\theta_v=45^\circ 
+图像长宽比固定为： 
+1:1 
+一、预训练模型部分
+这些模型不训练，只用于提供输入或特征。
+1. MASA / ID Tracker
+功能
+给视频中的关键目标分配跨帧身份 ID。
+例如：
+椅子1
+椅子2
+桌子1
+人1
+输入
+I_1,I_2,\dots,I_T​ 
+输出
+id_{k,t}​ 
+表示第 t 帧中的某个目标属于全局目标 k。
+是否有监督控制？
+没有。它是预训练模型，直接使用输出结果。
+2. Segmenter：SAM2 或 Grounded-SAM
+功能
+给每一帧中的关键目标生成 mask。
+输入
+I_t​ 
+以及 MASA / detector 给出的目标位置提示。
+输出
+mask_{k,t}​ 
+表示目标 k 在第 t 帧中的 2D 分割区域。
+同时可以得到：
+box_{k,t}​ 
+即 mask 的外接框。
+是否有监督控制？
+没有。它是预训练模型，直接提供伪标签。
+3. DINOv2
+功能
+提取每帧图像和每个目标区域的视觉特征。
+输入
+I_t​ 
+输出
+整帧特征：
+F_t​ 
+目标特征：
+f_{k,t}=Pool(F_t, mask_{k,t}) 
+是否有监督控制？
+没有。DINOv2 固定，用于提供特征。
+二、自己训练的模型部分
+第一版自己训练 5 个模块。
+模块 1：Frame Encoder
+功能
+把每帧图像的 DINOv2 特征压缩成一个帧级表示，用于预测相机运动。
+输入
+F_t​ 
+也就是 DINOv2 的整帧 feature map。
+网络
+简单 CNN / Transformer pooling / MLP pooling 都可以。第一版建议：
+F_t \rightarrow GlobalAveragePooling \rightarrow MLP 
+输出
+g_t​ 
+表示第 t 帧的全局视觉特征。
+是否有监督？
+没有直接监督。它通过后面的相机投影损失间接训练。
+模块 2：Camera Pose Network
+功能
+预测每一帧相机的相对位置和朝向。
+输入
+所有帧的全局特征序列：
+g_1,g_2,\dots,g_T​ 
+网络
+使用一个轻量时序 Transformer 或 GRU。
+第一版建议：
+\{g_t\}_{t=1}^{T} \rightarrow Temporal Transformer \rightarrow \{p_t,R_t\}_{t=1}^{T}​ 
+输出
+每一帧相机位姿：
+C_t=(p_t,R_t) 
+其中：
+p_t\in \mathbb{R}^3：相机位置； 
+R_t​：相机朝向，实际实现用 6D rotation representation。 
+强制固定第一帧：
+p_1=(0,0,-1) R_1=I 
+所以网络只真正预测：
+t=2,\dots,T 
+是否有监督？
+没有真实相机位姿监督。通过以下损失间接约束：
+目标投影 mask 要匹配真实 mask； 
+目标投影 box 要匹配真实 box； 
+相机轨迹要平滑。 
+模块 3：Object Track Encoder
+功能
+把同一个目标在多帧中的观测整合成一个目标级表示。
+比如把“椅子1”在所有可见帧中的 mask、box、DINO 特征聚合起来，得到“椅子1”的整体表示。
+输入
+对于目标 k：
+\{mask_{k,t}, box_{k,t}, f_{k,t}, t\}_{t\in \mathcal{V}_k}​​ 
+其中 \mathcal{V}_k​ 是目标 k 可见的帧集合。
+第一版建议不要直接输入原始大 mask，而是输入压缩后的 mask 表示：
+x_{k,t}=[box_{k,t}, area_{k,t}, e(mask_{k,t}), f_{k,t}, pos(t)] 
+其中：
+box_{k,t}​：外接框； 
+area_{k,t}​：mask 面积； 
+e(mask_{k,t})：小 CNN 编码后的 mask shape embedding； 
+f_{k,t}​：DINOv2 目标特征； 
+pos(t)：帧位置编码。 
+网络
+目标内部的时序 Transformer：
+\{x_{k,t}\}_{t\in \mathcal{V}_k} \rightarrow Object Track Transformer \rightarrow h_k​ 
+输出
+目标级表示：
+h_k​ 
+表示目标 k 的跨帧观测信息。
+是否有监督？
+没有直接监督。它通过后面的目标 3D 投影损失间接训练。
+模块 4：Object 3D Layout Decoder
+功能
+根据目标轨迹表示 h_k​，预测目标在规范 3D 空间中的位置、朝向和大小。
+输入
+h_k​ 
+网络
+MLP。
+输出
+q_k, r_k, s_k​ 
+其中：
+q_k\in \mathbb{R}^3：目标中心位置； 
+r_k：目标朝向，使用 6D rotation representation； 
+s_k\in \mathbb{R}^3：目标长宽高尺度。 
+所以目标布局为：
+L_k=(q_k,r_k,s_k) 
+是否有监督？
+没有真实 3D 位置监督。通过投影后的 2D mask / box 与真实 mask / box 对齐来监督。
+模块 5：Primitive Shape Decoder
+功能
+把每个目标表示成一个简单 3D 体。
+第一版直接用可缩放长方体 box primitive，不要上复杂 mesh、NeRF、3D Gaussian。
+也就是说，每个目标都是一个 3D box：
+S_k = Box(s_k) 
+再通过 q_k,r_k放到世界中。
+输入
+q_k,r_k,s_k​ 
+输出
+目标 3D box：
+O_k=Box(q_k,r_k,s_k) 
+包括 8 个 3D 顶点：
+V_k=\{v_{k,1},...,v_{k,8}\} 
+是否有监督？
+没有直接 3D 监督。通过投影后的 2D box 和 mask 监督。
+第一版用 box primitive 是最稳的，因为：
+参数少； 
+可微投影容易； 
+不需要类别先验； 
+对关键目标相对布局已经够用。 
+模块 6：Differentiable Projection Renderer
+功能
+把预测出来的 3D 目标投影到每一帧图像上，得到预测 2D box 和粗 mask。
+输入
+相机：
+C_t=(p_t,R_t) 
+目标：
+O_k=Box(q_k,r_k,s_k) 
+固定视场角：
+\theta=45^\circ 
+输出
+预测 2D box：
+\hat{box}_{k,t}​ 
+预测粗 mask：
+\hat{mask}_{k,t}​ 
+预测可见性：
+\hat{v}_{k,t}​ 
+第一版里，\hat{mask}_{k,t}​ 可以不用复杂渲染，直接由 3D box 的投影轮廓生成一个软 mask。
+是否有监督？
+有。这是主要监督来源。
+三、整个模型的数据流
+输入视频：
+I_{1:T}​ 
+经过预训练模型：
+I_{1:T} \rightarrow \{id_{k,t}, mask_{k,t}, box_{k,t}, F_t, f_{k,t}\} 
+然后进入自训练模型：
+F_t \rightarrow \text{Frame Encoder} \rightarrow g_t​ 
+\{g_t\}_{t=1}^{T} \rightarrow \text{Camera Pose Network} \rightarrow C_t​ 
+\{mask_{k,t}, box_{k,t}, f_{k,t}\}_{t\in \mathcal{V}_k} \rightarrow \text{Object Track Encoder} \rightarrow h_k​ 
+h_k \rightarrow \text{Object 3D Layout Decoder} \rightarrow q_k,r_k,s_k​
+q_k,r_k,s_k \rightarrow \text{Primitive Shape Decoder} \rightarrow O_k
+C_t,O_k \rightarrow \text{Differentiable Projection Renderer} \rightarrow \hat{box}_{k,t},\hat{mask}_{k,t},\hat{v}_{k,t}​ 
+四、监督目标
+第一版只用 5 个损失，够直接、够稳定。
+1. Box 投影损失
+预测的 3D 目标投影 box 要和 segmenter mask 得到的真实 box 对齐。
+L_{box}=\sum_{k,t} \|\hat{box}_{k,t}-box_{k,t}\|_1​ 
+这是第一版最重要、最稳定的监督。
+2. Mask 投影损失
+预测投影 mask 要和 segmenter 的 mask 对齐。
+L_{mask}=\sum_{k,t} Dice(\hat{mask}_{k,t},mask_{k,t})
+或者：
+L_{mask}=1-IoU(\hat{mask}_{k,t},mask_{k,t})
+第一版可以先让 L_{box}​ 权重大一些，L_{mask}​权重小一些。
+3. 可见性损失
+如果目标 k 在第 t 帧被检测到，那么预测的 3D 目标应该落在相机视锥内。
+L_{vis}=BCE(\hat{v}_{k,t},v_{k,t}) 
+其中：
+v_{k,t}=1 
+表示目标在第 t 帧可见。
+对没有检测到的目标，第一版不要强制 v=0，因为可能是遮挡或漏检。
+4. 相机平滑损失
+防止相机轨迹乱跳。
+L_{cam}= \sum_t \|p_{t+1}-p_t\|_2^2 + d(R_{t+1},R_t) 
+也可以加二阶平滑：
+L_{acc}= \sum_t \|p_{t+1}-2p_t+p_{t-1}\|_2^2​ 
+第一版建议加。
+5. 尺度正则损失
+防止目标无限大或无限小。
+L_{scale}= \sum_k \|\log s_k\|_2^2​ 
+或者限制：
+s_k \in [s_{min},s_{max}]
+第一版推荐直接用 sigmoid 映射到固定范围，比如：
+s_k \in [0.05, 2.0] 
+这样训练更稳。
+五、总损失
+第一版总损失：
+L= \lambda_{box}L_{box} + \lambda_{mask}L_{mask} + \lambda_{vis}L_{vis} + \lambda_{cam}L_{cam} + \lambda_{scale}L_{scale}​ 
+建议初始权重：
+\lambda_{box}=1.0
+\lambda_{mask}=0.5
+\lambda_{vis}=0.2
+\lambda_{cam}=0.1
+\lambda_{scale}=0.05 
+六、每个模块是否训练、是否有监督：总表
+模块
+类型
+输入
+输出
+是否训练
+监督来源
+MASA / ID Tracker
+预训练
+视频帧
+目标 ID
+否
+无
+SAM2 / Segmenter
+预训练
+视频帧 / proposal
+目标 mask、box
+否
+无
+DINOv2
+预训练
+视频帧
+帧特征、目标特征
+否
+无
+Frame Encoder
+自训练
+DINO 帧特征
+帧表示 g_t​
+是
+间接来自投影损失
+Camera Pose Network
+自训练
+帧表示序列
+相机位姿 C_t​
+是
+box/mask/可见性/平滑
+Object Track Encoder
+自训练
+目标多帧 mask、box、DINO 特征
+目标表示 h_k
+是
+间接来自投影损失
+Object 3D Layout Decoder
+自训练
+hkh_khk​
+目标位置、朝向、尺度
+是
+box/mask 投影损失
+Primitive Shape Decoder
+自训练/参数化
+位置、朝向、尺度
+3D box 目标
+是或无参数
+box/mask 投影损失
+Projection Renderer
+几何模块
+相机位姿 + 3D 目标
+投影 box/mask/可见性
+否
+计算损失
+七、第一版最终输出
+模型最终输出：
+1. 相机轨迹
+\{C_t=(p_t,R_t)\}_{t=1}^{T}​ 
+表示每一帧相机在相对坐标系中的位置和朝向。
+2. 关键目标 3D 布局
+\{O_k=(q_k,r_k,s_k)\}_{k=1}^{K}​ 
+表示每个关键目标的：
+相对位置； 
+朝向； 
+长宽高； 
+box primitive 形状。 
+3. 投影验证结果
+\hat{box}_{k,t},\hat{mask}_{k,t},\hat{v}_{k,t} 
+用于验证这个 3D 场景能否解释每一帧中的 2D 观测。
+八、一句话版本
+第一版网络就是：
+用 MASA 得到跨帧目标 ID，用 SAM2 得到目标 mask，用 DINOv2 得到图像和目标特征；然后训练一个模型预测每帧相机位姿和每个目标的 3D box，使这些 3D box 在固定 45^\circ 视锥体下投影回每帧时，尽可能匹配对应目标的 2D box 和 mask。第一帧相机固定在 (0,0,-1)，看向世界原点 (0,0,0)，所有结果都是相对 3D 坐标。
+
+--- TABLE 1 ---
+模块 | 类型 | 输入 | 输出 | 是否训练 | 监督来源
+MASA / ID Tracker | 预训练 | 视频帧 | 目标 ID | 否 | 无
+SAM2 / Segmenter | 预训练 | 视频帧 / proposal | 目标 mask、box | 否 | 无
+DINOv2 | 预训练 | 视频帧 | 帧特征、目标特征 | 否 | 无
+Frame Encoder | 自训练 | DINO 帧特征 | 帧表示 g_t​ | 是 | 间接来自投影损失
+Camera Pose Network | 自训练 | 帧表示序列 | 相机位姿 C_t​ | 是 | box/mask/可见性/平滑
+Object Track Encoder | 自训练 | 目标多帧 mask、box、DINO 特征 | 目标表示 h_k | 是 | 间接来自投影损失
+Object 3D Layout Decoder | 自训练 | hkh_khk​ | 目标位置、朝向、尺度 | 是 | box/mask 投影损失
+Primitive Shape Decoder | 自训练/参数化 | 位置、朝向、尺度 | 3D box 目标 | 是或无参数 | box/mask 投影损失
+Projection Renderer | 几何模块 | 相机位姿 + 3D 目标 | 投影 box/mask/可见性 | 否 | 计算损失
